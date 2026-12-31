@@ -24,7 +24,12 @@ The current test build is `laser-visualizer-1.0.8-test.jar`.
 
 ## Documentation
 
-Detailed installation, operation, terrain-rendering, and testing documentation will be maintained separately in the `docs` directory.
+Detailed documentation:
+
+- [Installation and Configuration](docs/INSTALLATION.md)
+- [User Guide](docs/USER_GUIDE.md)
+- [Terrain Intersection and Rendering](docs/TERRAIN_AND_RENDERING.md)
+- [Development Testing Results](docs/TEST_RESULTS.md)
 
 ## Known Limitations
 
@@ -39,3 +44,5 @@ Java source files are located in `src/main/java/com/bill/takx/laser/`.
 ## Status
 
 Development/test release. Not yet validated for operational use.
+
+
