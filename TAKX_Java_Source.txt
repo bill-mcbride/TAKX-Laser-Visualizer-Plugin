@@ -1,0 +1,1383 @@
+﻿========== SOURCE FILE: LaserBeamCalculator.java ==========
+package com.bill.takx.laser;
+
+import java.util.Objects;
+
+/**
+ * Calculates laser beam origin and endpoint coordinates.
+ *
+ * Combines terrain elevation, origin height, azimuth,
+ * elevation angle, and slant range.
+ *
+ * All altitudes and distances are expressed in meters.
+ */
+public final class LaserBeamCalculator {
+
+    private LaserBeamCalculator() {}
+
+    public record Beam(
+            LaserCoordinateConverter.GeographicPoint origin,
+            LaserCoordinateConverter.GeographicPoint endpoint) {}
+
+    /**
+     * Calculates the full beam without terrain clipping.
+     *
+     * @param latitude origin latitude in degrees
+     * @param longitude origin longitude in degrees
+     * @param terrainAltitude terrain elevation in meters
+     * @param settings user-selected laser parameters
+     * @return geographic beam origin and endpoint
+     */
+    public static Beam calculate(
+            double latitude,
+            double longitude,
+            double terrainAltitude,
+            LaserSettings settings) {
+
+        Objects.requireNonNull(settings, "Settings required");
+
+        if (!Double.isFinite(latitude) || latitude < -90 || latitude > 90
+                || !Double.isFinite(longitude) || longitude < -180 || longitude > 180
+                || !Double.isFinite(terrainAltitude)) {
+            throw new IllegalArgumentException("Invalid origin coordinates");
+        }
+
+        // Convert height above terrain to absolute altitude.
+        double originAltitude =
+                terrainAltitude + settings.originHeight();
+
+        var origin = new LaserCoordinateConverter.GeographicPoint(
+                latitude,
+                longitude,
+                originAltitude
+        );
+
+        // Calculate endpoint in Earth-centered coordinates.
+        var ecefEndpoint = LaserGeometry.calculateEndpoint(
+                latitude,
+                longitude,
+                originAltitude,
+                settings.azimuth(),
+                settings.elevation(),
+                settings.range()
+        );
+
+        // Convert endpoint back to geographic coordinates.
+        var endpoint =
+                LaserCoordinateConverter.toGeographic(ecefEndpoint);
+
+        return new Beam(origin, endpoint);
+    }
+
+    public static void main(String[] args) {
+
+        LaserSettings settings = LaserSettings.defaults();
+
+        Beam result = calculate(
+                40.0,
+                -111.0,
+                1500.0,
+                settings
+        );
+
+        System.out.println("3D LASER TEST");
+        System.out.println("--------------");
+
+        System.out.printf("Origin latitude: %.6f%n",
+                result.origin().latitude());
+
+        System.out.printf("Origin longitude: %.6f%n",
+                result.origin().longitude());
+
+        System.out.printf("Origin altitude: %.3f m%n",
+                result.origin().altitude());
+
+        System.out.printf("Endpoint latitude: %.6f%n",
+                result.endpoint().latitude());
+
+        System.out.printf("Endpoint longitude: %.6f%n",
+                result.endpoint().longitude());
+
+        System.out.printf("Endpoint altitude: %.3f m%n",
+                result.endpoint().altitude());
+
+        var a = LaserGeometry.geographicToECEF(
+                result.origin().latitude(),
+                result.origin().longitude(),
+                result.origin().altitude()
+        );
+
+        var b = LaserGeometry.geographicToECEF(
+                result.endpoint().latitude(),
+                result.endpoint().longitude(),
+                result.endpoint().altitude()
+        );
+
+        double distance = Math.sqrt(
+                Math.pow(b.x() - a.x(), 2)
+                + Math.pow(b.y() - a.y(), 2)
+                + Math.pow(b.z() - a.z(), 2)
+        );
+
+        System.out.printf("Beam length: %.3f meters%n", distance);
+
+        if (Math.abs(distance - settings.range()) > 0.001) {
+            throw new AssertionError("Incorrect beam length");
+        }
+
+        System.out.println("LASER CALCULATION PASSED");
+    }
+}
+
+========== SOURCE FILE: LaserBeamLayer.java ==========
+package com.bill.takx.laser;
+ 
+import gov.nasa.worldwind.WorldWind;
+import gov.nasa.worldwind.avlist.AVKey;
+import gov.nasa.worldwind.geom.Position;
+import gov.nasa.worldwind.layers.RenderableLayer;
+import gov.nasa.worldwind.render.BasicShapeAttributes;
+import gov.nasa.worldwind.render.Material;
+import gov.nasa.worldwind.render.Path;
+ 
+import gov.takx.api.globe.IGlobeDelegate;
+import gov.takx.api.layer.LayerGroup;
+import gov.takx.api.layer.IRaptorLayer;
+ 
+import java.awt.Color;
+import java.util.Arrays;
+import java.util.Objects;
+ 
+/**
+ * Manages the visible three-dimensional laser beam.
+ *
+ * Uses NASA WorldWind Path objects to display:
+ *
+ * 1. A green laser beam between calculated geographic positions.
+ * 2. A yellow vertical marker showing the origin height.
+ *
+ * Both paths use absolute altitude coordinates.
+ *
+ * Terrain collision is calculated separately. The WorldWind
+ * depth buffer may still hide portions of the beam behind terrain.
+ */
+public class LaserBeamLayer {
+ 
+    private final IGlobeDelegate globe;
+    private final RenderableLayer layer;
+    private final Path beam;
+
+    /** Vertical diagnostic line from terrain to the laser origin. */
+    private final Path originMarker;
+    private final IRaptorLayer installedLayer;
+ 
+    public LaserBeamLayer(IGlobeDelegate globe) {
+ 
+        this.globe = Objects.requireNonNull(globe);
+ 
+        layer = new RenderableLayer();
+        layer.setName("3D Laser Visualizer");
+ 
+        beam = new Path();
+        // Use absolute altitude rather than terrain-relative height.
+        beam.setAltitudeMode(WorldWind.ABSOLUTE);
+        beam.setPathType(AVKey.LINEAR);
+        // Preserve straight 3D geometry instead of draping over terrain.
+        beam.setFollowTerrain(false);
+        beam.setNumSubsegments(1);
+        beam.setExtrude(false);
+        beam.setVisible(false);
+ 
+        BasicShapeAttributes attributes =
+                new BasicShapeAttributes();
+ 
+        attributes.setOutlineMaterial(
+                new Material(Color.GREEN));
+ 
+        attributes.setOutlineWidth(2.0);
+        attributes.setDrawInterior(false);
+ 
+        // Apply the configured beam color and line width.
+        beam.setAttributes(attributes);
+ 
+        layer.addRenderable(beam);
+
+        // Yellow vertical marker identifying the laser origin.
+        originMarker = new Path();
+        originMarker.setAltitudeMode(WorldWind.ABSOLUTE);
+        originMarker.setPathType(AVKey.LINEAR);
+        originMarker.setFollowTerrain(false);
+        originMarker.setNumSubsegments(1);
+        originMarker.setExtrude(false);
+        originMarker.setVisible(false);
+
+        BasicShapeAttributes markerAttributes =
+                new BasicShapeAttributes();
+
+        markerAttributes.setOutlineMaterial(
+                new Material(Color.YELLOW));
+        markerAttributes.setOutlineWidth(3.0);
+        markerAttributes.setDrawInterior(false);
+
+        originMarker.setAttributes(markerAttributes);
+        layer.addRenderable(originMarker);
+ 
+        installedLayer = globe.addLayer(
+                layer,
+                LayerGroup.INTERNAL_TOOLS,
+                false
+        );
+    }
+ 
+    /**
+     * Updates the visible beam endpoints.
+     *
+     * @param origin absolute geographic starting position
+     * @param endpoint absolute geographic ending position
+     */
+    public void updateBeam(Position origin, Position endpoint) {
+ 
+        Objects.requireNonNull(origin);
+        Objects.requireNonNull(endpoint);
+ 
+        // Replace the existing beam geometry with the new endpoints.
+        beam.setPositions(Arrays.asList(origin, endpoint));
+        beam.setVisible(true);
+ 
+        globe.redraw();
+    }
+ 
+    /**
+     * Updates the diagnostic marker between the terrain surface
+     * and the calculated laser origin.
+     *
+     * @param origin calculated laser origin
+     * @param heightMeters laser height above terrain, in meters
+     */
+    public void updateOriginMarker(
+            Position origin,
+            double heightMeters) {
+
+        Objects.requireNonNull(origin);
+
+        if (!Double.isFinite(heightMeters) ||
+                heightMeters < 0.0) {
+            throw new IllegalArgumentException(
+                    "Invalid origin marker height");
+        }
+
+        Position ground = Position.fromDegrees(
+                origin.getLatitude().degrees,
+                origin.getLongitude().degrees,
+                origin.getAltitude() - heightMeters
+        );
+
+        originMarker.setPositions(
+                Arrays.asList(ground, origin));
+        originMarker.setVisible(true);
+        globe.redraw();
+    }
+
+    public void setColor(Color color) {
+ 
+        Objects.requireNonNull(color);
+ 
+        BasicShapeAttributes attributes =
+                new BasicShapeAttributes(beam.getAttributes());
+ 
+        attributes.setOutlineMaterial(new Material(color));
+        // Apply the configured beam color and line width.
+        beam.setAttributes(attributes);
+ 
+        globe.redraw();
+    }
+ 
+    public void setVisible(boolean visible) {
+ 
+        beam.setVisible(visible);
+        originMarker.setVisible(visible);
+        globe.redraw();
+    }
+ 
+    /**
+     * Recalculates and displays the beam using current settings.
+     *
+     * Selects either the full beam or the terrain-clipped beam
+     * depending on whether terrain collision is enabled.
+     */
+    public void updateFromSettings(
+            double latitude,
+            double longitude,
+            double terrainAltitude,
+            LaserSettings settings) {
+
+        if (settings.terrainCollision()) {
+            throw new UnsupportedOperationException(
+                    "Terrain collision is not implemented yet");
+        }
+
+        LaserBeamCalculator.Beam result =
+                LaserBeamCalculator.calculate(
+                        latitude,
+                        longitude,
+                        terrainAltitude,
+                        settings
+                );
+
+        applyCalculatedBeam(result, settings);
+    }
+
+    public void applyCalculatedBeam(
+            LaserBeamCalculator.Beam result,
+            LaserSettings settings) {
+
+        Objects.requireNonNull(result);
+        Objects.requireNonNull(settings);
+
+        var origin = result.origin();
+        var endpoint = result.endpoint();
+
+        Position startPosition = Position.fromDegrees(
+                origin.latitude(),
+                origin.longitude(),
+                origin.altitude()
+        );
+
+        Position endPosition = Position.fromDegrees(
+                endpoint.latitude(),
+                endpoint.longitude(),
+                endpoint.altitude()
+        );
+
+        updateBeam(startPosition, endPosition);
+        updateOriginMarker(startPosition, settings.originHeight());
+        setColor(settings.color());
+        setVisible(settings.visible());
+    }
+
+    public void remove() {
+ 
+        globe.removeLayer(installedLayer);
+        globe.redraw();
+    }
+}
+
+
+========== SOURCE FILE: LaserControlPanel.java ==========
+package com.bill.takx.laser;
+
+import javax.swing.*;
+import java.awt.*;
+import java.util.function.Consumer;
+
+public class LaserControlPanel extends JPanel {
+
+    private final JSlider azimuthSlider = new JSlider(0, 360, 0);
+    private final JSlider elevationSlider = new JSlider(-90, 90, 0);
+    private final JSlider rangeSlider = new JSlider(0, 20000, 5000);
+
+    private final JSpinner azimuthValue =
+            new JSpinner(new SpinnerNumberModel(0.0, 0.0, 360.0, 0.1));
+    private final JSpinner elevationValue =
+            new JSpinner(new SpinnerNumberModel(0.0, -90.0, 90.0, 0.1));
+    private final JSpinner rangeValue =
+            new JSpinner(new SpinnerNumberModel(5000.0, 0.0, 20000.0, 1.0));
+
+    private final JSpinner heightValue =
+            new JSpinner(new SpinnerNumberModel(1.5, 0.0, 10000.0, 0.1));
+
+    private final JComboBox<String> colorChoice =
+            new JComboBox<>(new String[]{"Green", "Red", "Blue", "Yellow"});
+
+    private final JCheckBox collisionCheck =
+            new JCheckBox("Stop beam at terrain", false);
+
+    private final JCheckBox visibleCheck =
+            new JCheckBox("Beam visible", true);
+
+    private final JButton selectOriginButton =
+            new JButton("Select Origin on Map");
+
+    private boolean updating = false;
+
+    public LaserControlPanel(Consumer<LaserSettings> onChange, Runnable onSelectOrigin) {
+
+        setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+
+        addControl("Azimuth (degrees)", azimuthSlider, azimuthValue);
+        addControl("Elevation (degrees)", elevationSlider, elevationValue);
+        addControl("Range (meters)", rangeSlider, rangeValue);
+
+        JPanel heightRow = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        heightRow.add(new JLabel("Origin height (m AGL):"));
+        heightRow.add(heightValue);
+        add(heightRow);
+
+        JPanel colorRow = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        colorRow.add(new JLabel("Beam color:"));
+        colorRow.add(colorChoice);
+        add(colorRow);
+
+        add(visibleCheck);
+        add(selectOriginButton);
+
+        selectOriginButton.addActionListener(e -> onSelectOrigin.run());
+
+        collisionCheck.setEnabled(true);
+        collisionCheck.setToolTipText(
+                "Terrain collision will be available in a future version");
+        add(collisionCheck);
+
+        connect(azimuthSlider, azimuthValue, onChange);
+        connect(elevationSlider, elevationValue, onChange);
+        connect(rangeSlider, rangeValue, onChange);
+
+        heightValue.addChangeListener(e -> notifyChange(onChange));
+        colorChoice.addActionListener(e -> notifyChange(onChange));
+        visibleCheck.addActionListener(e -> notifyChange(onChange));
+        collisionCheck.addActionListener(e -> notifyChange(onChange));
+    }
+
+    private void addControl(String title, JSlider slider, JSpinner spinner) {
+
+        JPanel row = new JPanel(new BorderLayout(5, 5));
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 75));
+        row.setBorder(BorderFactory.createTitledBorder(title));
+
+        spinner.setPreferredSize(new Dimension(90, 28));
+        row.add(slider, BorderLayout.CENTER);
+        row.add(spinner, BorderLayout.EAST);
+
+        add(row);
+    }
+
+    private void connect(
+            JSlider slider,
+            JSpinner spinner,
+            Consumer<LaserSettings> onChange) {
+
+        slider.addChangeListener(e -> {
+            if (updating) return;
+            updating = true;
+            spinner.setValue((double) slider.getValue());
+            updating = false;
+            notifyChange(onChange);
+        });
+
+        spinner.addChangeListener(e -> {
+            if (updating) return;
+            updating = true;
+            slider.setValue((int) Math.round(
+                    ((Number) spinner.getValue()).doubleValue()));
+            updating = false;
+            notifyChange(onChange);
+        });
+    }
+
+    private void notifyChange(Consumer<LaserSettings> onChange) {
+
+        Color color = switch (colorChoice.getSelectedIndex()) {
+            case 1 -> Color.RED;
+            case 2 -> Color.BLUE;
+            case 3 -> Color.YELLOW;
+            default -> Color.GREEN;
+        };
+
+        LaserSettings settings = new LaserSettings(
+                ((Number) azimuthValue.getValue()).doubleValue(),
+                ((Number) elevationValue.getValue()).doubleValue(),
+                ((Number) rangeValue.getValue()).doubleValue(),
+                ((Number) heightValue.getValue()).doubleValue(),
+                color,
+                collisionCheck.isSelected(),
+                visibleCheck.isSelected()
+        );
+
+        onChange.accept(settings);
+    }
+}
+
+========== SOURCE FILE: LaserCoordinateConverter.java ==========
+package com.bill.takx.laser;
+
+public final class LaserCoordinateConverter {
+
+    private static final double A = 6378137.0;
+    private static final double E2 = 6.69437999014e-3;
+    private static final double B =
+            A * Math.sqrt(1.0 - E2);
+
+    private LaserCoordinateConverter() {}
+
+    public record GeographicPoint(
+            double latitude,
+            double longitude,
+            double altitude) {}
+
+    public static GeographicPoint toGeographic(
+            LaserGeometry.Point3D point) {
+
+        double x = point.x();
+        double y = point.y();
+        double z = point.z();
+
+        if (!Double.isFinite(x) || !Double.isFinite(y)
+                || !Double.isFinite(z)) {
+            throw new IllegalArgumentException("Invalid ECEF coordinates");
+        }
+
+        double p = Math.hypot(x, y);
+
+        if (p < 1e-8) {
+            if (Math.abs(z) < 1e-8) {
+                throw new IllegalArgumentException("Earth center is undefined");
+            }
+
+            return new GeographicPoint(
+                    z >= 0 ? 90.0 : -90.0,
+                    0.0,
+                    Math.abs(z) - B
+            );
+        }
+
+        double longitude = Math.atan2(y, x);
+        double latitude = Math.atan2(z, p * (1.0 - E2));
+
+        for (int i = 0; i < 12; i++) {
+            double sinLat = Math.sin(latitude);
+
+            double n = A /
+                    Math.sqrt(1.0 - E2 * sinLat * sinLat);
+
+            double next = Math.atan2(
+                    z + E2 * n * sinLat, p);
+
+            if (Math.abs(next - latitude) < 1e-13) {
+                latitude = next;
+                break;
+            }
+
+            latitude = next;
+        }
+
+        double sinLat = Math.sin(latitude);
+        double n = A /
+                Math.sqrt(1.0 - E2 * sinLat * sinLat);
+
+        double altitude;
+
+        if (Math.abs(Math.cos(latitude)) > 1e-8) {
+            altitude = p / Math.cos(latitude) - n;
+        } else {
+            altitude = z / sinLat - n * (1.0 - E2);
+        }
+
+        return new GeographicPoint(
+                Math.toDegrees(latitude),
+                Math.toDegrees(longitude),
+                altitude
+        );
+    }
+
+    public static void main(String[] args) {
+
+        var original = LaserGeometry.geographicToECEF(
+                40.0, -111.0, 1500.0);
+
+        var recovered = toGeographic(original);
+
+        System.out.printf(
+                "Latitude: %.6f%nLongitude: %.6f%nAltitude: %.3f m%n",
+                recovered.latitude(),
+                recovered.longitude(),
+                recovered.altitude()
+        );
+
+        if (Math.abs(recovered.latitude() - 40.0) > 1e-7
+                || Math.abs(recovered.longitude() + 111.0) > 1e-7
+                || Math.abs(recovered.altitude() - 1500.0) > 0.001) {
+            throw new AssertionError("Coordinate conversion failed");
+        }
+
+        System.out.println("Coordinate conversion PASSED");
+    }
+}
+
+========== SOURCE FILE: LaserGeometry.java ==========
+package com.bill.takx.laser;
+
+/**
+ * Geodetic laser geometry utilities.
+ *
+ * Converts geographic positions to Earth-centered, Earth-fixed (ECEF)
+ * coordinates and calculates a laser endpoint using local east,
+ * north, and up direction vectors.
+ *
+ * Azimuth is measured clockwise from north. Positive elevation
+ * angles point above the local horizontal plane.
+ *
+ * Distances and altitudes are expressed in meters.
+ */
+public final class LaserGeometry {
+
+    private static final double EARTH_RADIUS = 6378137.0;
+    private static final double EARTH_E2 = 6.69437999014e-3;
+
+    private LaserGeometry() {}
+
+    public record Point3D(double x, double y, double z) {}
+
+    /**
+     * Converts geodetic latitude, longitude, and altitude to ECEF.
+     *
+     * Uses WGS84 ellipsoid parameters.
+     *
+     * @param latitude geodetic latitude in degrees
+     * @param longitude longitude in degrees
+     * @param altitude altitude above the reference ellipsoid in meters
+     * @return Earth-centered Cartesian coordinates in meters
+     */
+    public static Point3D geographicToECEF(
+            double latitude,
+            double longitude,
+            double altitude) {
+
+        double lat = Math.toRadians(latitude);
+        double lon = Math.toRadians(longitude);
+
+        double sinLat = Math.sin(lat);
+        double cosLat = Math.cos(lat);
+
+        double n = EARTH_RADIUS /
+                Math.sqrt(1 - EARTH_E2 * sinLat * sinLat);
+
+        return new Point3D(
+                (n + altitude) * cosLat * Math.cos(lon),
+                (n + altitude) * cosLat * Math.sin(lon),
+                (n * (1 - EARTH_E2) + altitude) * sinLat
+        );
+    }
+
+    /**
+     * Calculates the laser endpoint in ECEF coordinates.
+     *
+     * The local east-north-up direction is transformed into ECEF,
+     * then multiplied by the requested slant range.
+     *
+     * @param latitude origin latitude in degrees
+     * @param longitude origin longitude in degrees
+     * @param altitude origin altitude in meters
+     * @param azimuth clockwise direction from north in degrees
+     * @param elevation vertical angle in degrees
+     * @param range three-dimensional beam length in meters
+     * @return calculated endpoint in ECEF coordinates
+     */
+    public static Point3D calculateEndpoint(
+            double latitude,
+            double longitude,
+            double altitude,
+            double azimuth,
+            double elevation,
+            double range) {
+
+        if (!Double.isFinite(latitude) || latitude < -90 || latitude > 90
+                || !Double.isFinite(longitude) || longitude < -180 || longitude > 180
+                || !Double.isFinite(altitude)
+                || !Double.isFinite(azimuth) || azimuth < 0 || azimuth > 360
+                || !Double.isFinite(elevation) || elevation < -90 || elevation > 90
+                || !Double.isFinite(range) || range < 0 || range > 20000) {
+            throw new IllegalArgumentException("Invalid laser geometry input");
+        }
+
+        Point3D origin =
+                geographicToECEF(latitude, longitude, altitude);
+
+        double lat = Math.toRadians(latitude);
+        double lon = Math.toRadians(longitude);
+        double az = Math.toRadians(azimuth);
+        double el = Math.toRadians(elevation);
+
+        // Resolve the beam direction into local ENU components.
+        double east = Math.cos(el) * Math.sin(az);
+        double north = Math.cos(el) * Math.cos(az);
+        double up = Math.sin(el);
+
+        // Rotate the local direction vector into ECEF coordinates.
+        double dx =
+                -Math.sin(lon) * east
+                - Math.sin(lat) * Math.cos(lon) * north
+                + Math.cos(lat) * Math.cos(lon) * up;
+
+        double dy =
+                Math.cos(lon) * east
+                - Math.sin(lat) * Math.sin(lon) * north
+                + Math.cos(lat) * Math.sin(lon) * up;
+
+        double dz =
+                Math.cos(lat) * north
+                + Math.sin(lat) * up;
+
+        return new Point3D(
+                origin.x() + range * dx,
+                origin.y() + range * dy,
+                origin.z() + range * dz
+        );
+    }
+
+    public static void main(String[] args) {
+
+        Point3D origin = geographicToECEF(40.0, -111.0, 1500.0);
+
+        Point3D endpoint = calculateEndpoint(
+                40.0, -111.0, 1500.0,
+                90.0, 0.0, 5000.0
+        );
+
+        double distance = Math.sqrt(
+                Math.pow(endpoint.x() - origin.x(), 2)
+                + Math.pow(endpoint.y() - origin.y(), 2)
+                + Math.pow(endpoint.z() - origin.z(), 2)
+        );
+
+        System.out.printf("Beam length: %.3f meters%n", distance);
+
+        if (Math.abs(distance - 5000.0) > 0.001) {
+            throw new AssertionError("Incorrect beam length");
+        }
+
+        System.out.println("Geometry test PASSED");
+    }
+}
+
+========== SOURCE FILE: LaserSettings.java ==========
+package com.bill.takx.laser;
+
+import java.awt.Color;
+import java.util.Objects;
+
+public record LaserSettings(
+        double azimuth,
+        double elevation,
+        double range,
+        double originHeight,
+        Color color,
+        boolean terrainCollision,
+        boolean visible) {
+
+    public LaserSettings {
+        if (!Double.isFinite(azimuth)
+                || azimuth < 0 || azimuth > 360)
+            throw new IllegalArgumentException("Azimuth must be 0 to 360");
+
+        if (!Double.isFinite(elevation)
+                || elevation < -90 || elevation > 90)
+            throw new IllegalArgumentException("Elevation must be -90 to 90");
+
+        if (!Double.isFinite(range)
+                || range < 0 || range > 20000)
+            throw new IllegalArgumentException("Range must be 0 to 20000 meters");
+
+        if (!Double.isFinite(originHeight))
+            throw new IllegalArgumentException("Invalid origin height");
+
+        Objects.requireNonNull(color, "Color is required");
+    }
+
+    public static LaserSettings defaults() {
+        return new LaserSettings(
+                0.0,
+                0.0,
+                5000.0,
+                1.5,
+                Color.GREEN,
+                false,
+                true
+        );
+    }
+}
+
+========== SOURCE FILE: LaserTerrainBeamCalculator.java ==========
+package com.bill.takx.laser;
+
+import java.util.Objects;
+
+/**
+ * Applies terrain collision detection to a calculated laser beam.
+ *
+ * First calculates the full beam using LaserBeamCalculator.
+ *
+ * When terrain collision is disabled, the full beam is returned.
+ *
+ * When enabled, LaserTerrainCollision traces the beam against
+ * terrain elevations supplied by LaserTerrainService.
+ *
+ * The resulting endpoint is the first detected terrain
+ * intersection or the original maximum-range endpoint.
+ */
+public final class LaserTerrainBeamCalculator {
+
+private LaserTerrainBeamCalculator() {}
+ 
+    /**
+     * Calculates a laser beam with optional terrain stopping.
+     *
+     * @param latitude origin latitude in degrees
+     * @param longitude origin longitude in degrees
+     * @param terrainAltitude terrain elevation in meters
+     * @param settings laser configuration parameters
+     * @return complete or terrain-clipped beam
+     */
+    public static LaserBeamCalculator.Beam calculate(
+            double latitude,
+            double longitude,
+            double terrainAltitude,
+            LaserSettings settings) {
+ 
+        Objects.requireNonNull(settings);
+ 
+        LaserBeamCalculator.Beam fullBeam =
+                LaserBeamCalculator.calculate(
+                        latitude,
+                        longitude,
+                        terrainAltitude,
+                        settings);
+ 
+        // Return full range when terrain stopping is disabled.
+        if (!settings.terrainCollision()) {
+            return fullBeam;
+        }
+ 
+        // Trace the beam against sampled terrain elevations.
+        LaserTerrainCollision.Result collision =
+                LaserTerrainCollision.trace(
+                        fullBeam,
+                        (lat, lon) ->
+                                LaserTerrainService.queryTerrain(
+                                        lat, lon).elevation());
+ 
+        if (collision.blocked()) {
+            System.out.printf(
+                    "LASER TERRAIN COLLISION: %.3f meters%n",
+                    collision.distanceMeters());
+        }
+ 
+        return new LaserBeamCalculator.Beam(
+                fullBeam.origin(),
+                collision.endpoint());
+    }
+}
+
+========== SOURCE FILE: LaserTerrainCollision.java ==========
+package com.bill.takx.laser;
+
+import java.util.Objects;
+
+/**
+ * Traces a laser beam against sampled terrain elevations.
+ *
+ * The beam is represented as a straight line in ECEF coordinates.
+ *
+ * Terrain elevations are sampled at regular intervals along
+ * the beam until an intersection is detected.
+ *
+ * The first detected intersection is refined using binary search.
+ *
+ * Sampling resolution is controlled by SAMPLE_STEP.
+ */
+public final class LaserTerrainCollision {
+
+    /**
+     * Distance in meters between terrain elevation samples.
+     *
+     * A 10-meter interval improves detection of narrow terrain
+     * obstructions compared with the previous 50-meter interval.
+     *
+     * Smaller intervals increase terrain elevation queries.
+     */
+    private static final double SAMPLE_STEP = 10.0;
+    /**
+     * Number of binary-search iterations used to refine
+     * the detected terrain intersection.
+     */
+    private static final int REFINE_STEPS = 12;
+
+    private LaserTerrainCollision() {}
+
+    @FunctionalInterface
+    public interface TerrainElevation {
+        double elevation(double latitude, double longitude);
+    }
+
+    public record Result(
+            LaserCoordinateConverter.GeographicPoint endpoint,
+            boolean blocked,
+            double distanceMeters) {}
+
+    /**
+     * Traces a beam against terrain elevations.
+     *
+     * @param beam complete laser beam
+     * @param terrain terrain elevation lookup function
+     * @return collision endpoint, blocked state, and distance
+     */
+    public static Result trace(
+            LaserBeamCalculator.Beam beam,
+            TerrainElevation terrain) {
+
+        Objects.requireNonNull(beam);
+        Objects.requireNonNull(terrain);
+
+        var start = LaserGeometry.geographicToECEF(
+                beam.origin().latitude(),
+                beam.origin().longitude(),
+                beam.origin().altitude());
+
+        var end = LaserGeometry.geographicToECEF(
+                beam.endpoint().latitude(),
+                beam.endpoint().longitude(),
+                beam.endpoint().altitude());
+
+        double dx = end.x() - start.x();
+        double dy = end.y() - start.y();
+        double dz = end.z() - start.z();
+
+        double length = Math.sqrt(
+                dx * dx + dy * dy + dz * dz);
+
+        if (!Double.isFinite(length)) {
+            throw new IllegalArgumentException(
+                    "Invalid beam length");
+        }
+
+        if (length == 0.0) {
+            return new Result(beam.origin(), false, 0.0);
+        }
+
+        double lastClear = 0.0;
+
+        // Sample terrain along the beam at fixed intervals.
+        for (double distance = SAMPLE_STEP;
+             distance < length;
+             distance += SAMPLE_STEP) {
+
+            var point = pointAt(
+                    start, dx, dy, dz,
+                    distance / length);
+
+            if (intersects(point, terrain)) {
+                return refine(
+                        start, dx, dy, dz,
+                        length, lastClear,
+                        distance, terrain);
+            }
+
+            lastClear = distance;
+        }
+
+        var endpoint = pointAt(
+                start, dx, dy, dz, 1.0);
+
+        if (intersects(endpoint, terrain)) {
+            return refine(
+                    start, dx, dy, dz,
+                    length, lastClear,
+                    length, terrain);
+        }
+
+        return new Result(
+                beam.endpoint(), false, length);
+    }
+
+    private static Result refine(
+            LaserGeometry.Point3D start,
+            double dx,
+            double dy,
+            double dz,
+            double length,
+            double clear,
+            double blocked,
+            TerrainElevation terrain) {
+
+        // Narrow the intersection interval using binary search.
+        for (int i = 0; i < REFINE_STEPS; i++) {
+
+            double middle = (clear + blocked) / 2.0;
+
+            var point = pointAt(
+                    start, dx, dy, dz,
+                    middle / length);
+
+            if (intersects(point, terrain)) {
+                blocked = middle;
+            } else {
+                clear = middle;
+            }
+        }
+
+        double hitDistance = (clear + blocked) / 2.0;
+
+        var hit = pointAt(
+                start, dx, dy, dz,
+                hitDistance / length);
+
+        return new Result(
+                hit, true, hitDistance);
+    }
+
+    private static boolean intersects(
+            LaserCoordinateConverter.GeographicPoint point,
+            TerrainElevation terrain) {
+
+        double elevation = terrain.elevation(
+                point.latitude(),
+                point.longitude());
+
+        if (!Double.isFinite(elevation)) {
+            throw new IllegalStateException(
+                    "Terrain elevation unavailable");
+        }
+
+        // A collision occurs when the beam reaches terrain height.
+        return point.altitude() <= elevation;
+    }
+
+    private static LaserCoordinateConverter.GeographicPoint pointAt(
+            LaserGeometry.Point3D start,
+            double dx,
+            double dy,
+            double dz,
+            double fraction) {
+
+        var ecef = new LaserGeometry.Point3D(
+                start.x() + dx * fraction,
+                start.y() + dy * fraction,
+                start.z() + dz * fraction);
+
+        return LaserCoordinateConverter.toGeographic(ecef);
+    }
+}
+
+========== SOURCE FILE: LaserTerrainService.java ==========
+package com.bill.takx.laser;
+
+import com.atakmap.map.elevation.ElevationManager;
+import com.atakmap.coremap.maps.coords.GeoPointMetaData;
+
+public final class LaserTerrainService {
+
+    private LaserTerrainService() {}
+
+    public record TerrainResult(
+            double latitude,
+            double longitude,
+            double elevation,
+            String source) {}
+
+    public static TerrainResult queryTerrain(
+            double latitude,
+            double longitude) {
+
+        if (!Double.isFinite(latitude) || latitude < -90 || latitude > 90
+                || !Double.isFinite(longitude) || longitude < -180 || longitude > 180) {
+            throw new IllegalArgumentException("Invalid geographic coordinates");
+        }
+
+        var parameters = new ElevationManager.QueryParameters();
+        var metadata = new GeoPointMetaData();
+
+        double elevation = ElevationManager.getElevation(
+                latitude,
+                longitude,
+                parameters,
+                metadata
+        );
+
+        if (!Double.isFinite(elevation)) {
+            throw new IllegalStateException(
+                    "No valid terrain elevation available at this location");
+        }
+
+        return new TerrainResult(
+                latitude,
+                longitude,
+                elevation,
+                metadata.getAltitudeSource()
+        );
+    }
+}
+
+========== SOURCE FILE: LaserVisualizerPlugin.java ==========
+package com.bill.takx.laser;
+
+import gov.takx.api.plugin.app.AAppPlugin;
+import gov.takx.platform.ui.ComponentDescriptorBuilder;
+import javax.swing.SwingUtilities;
+import javax.swing.SwingWorker;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.CancellationException;
+import gov.takx.api.plugin.annotations.AppPlugin;
+import gov.takx.api.plugin.annotations.PluginSpecification;
+import gov.takx.api.plugin.annotations.PluginDescriptor;
+
+@AppPlugin(
+    spec = @PluginSpecification(
+        family = "com.bill.takx",
+        type = "laser-visualizer",
+        version = "1.0.8",
+        iconPath = "laser-icon.png"
+    ),
+    descriptor = @PluginDescriptor(
+        name = "3D Laser Visualizer",
+        description = "Interactive 3D laser beam visualization for TAKX",
+        vendor = "Bill McBride"
+    )
+)
+public class LaserVisualizerPlugin extends AAppPlugin {
+
+    private LaserSettings settings = LaserSettings.defaults();
+
+    private double originLatitude = 40.0;
+    private double originLongitude = -111.0;
+    private LaserBeamLayer laserLayer;
+    private LaserControlPanel controlPanel;
+    private boolean running = false;
+    private final AtomicLong terrainRequestId = new AtomicLong(0);
+    private SwingWorker<LaserBeamCalculator.Beam, Void> terrainWorker;
+    private java.awt.Component originSelectionComponent;
+    private java.awt.event.MouseAdapter originSelectionListener;
+
+    public LaserVisualizerPlugin() {
+        super();
+    }
+
+    @Override
+    protected void onDelegateInjected() {
+        super.onDelegateInjected();
+        System.out.println("3D Laser Visualizer initialized");
+    }
+
+    @Override
+    public void start() throws Exception {
+        running = true;
+
+        delegate.getGlobeManager().doWhenGlobeReady(globe -> {
+            if (!running || laserLayer != null) {
+                return;
+            }
+
+            if (globe != delegate.getGlobeManager().getPrimaryGlobeDelegate()) {
+                return;
+            }
+
+            laserLayer = new LaserBeamLayer(globe);
+
+            controlPanel = new LaserControlPanel(newSettings -> {
+                settings = newSettings;
+                requestBeamUpdate();
+              
+            }, this::beginOriginSelection);
+
+            var descriptor = new ComponentDescriptorBuilder(
+                    controlPanel,
+                    "3D Laser Controls"
+            )
+                    .setToolbarButtonVisible(true)
+                    .setParentScrollingEnabled(true)
+                    .setCloseable(true)
+                    .build();
+
+            delegate.getUISpaceManager().addComponent(
+                    descriptor,
+                    controlPanel
+            );
+
+            System.out.println("LASER CONTROL PANEL ATTACHED");
+
+            System.out.println("3D Laser layer attached to TAKX globe");
+            requestBeamUpdate();
+            System.out.println("LASER BEAM DISPLAY REQUESTED");
+        });
+    }
+
+    @Override
+    public void stop() throws Exception {
+        running = false;
+        terrainRequestId.incrementAndGet();
+
+        if (terrainWorker != null) {
+            terrainWorker.cancel(true);
+            terrainWorker = null;
+        }
+
+        cancelOriginSelection();
+
+        if (controlPanel != null) {
+            delegate.getUISpaceManager().removeComponent(controlPanel);
+            controlPanel = null;
+        }
+
+        if (laserLayer != null) {
+            laserLayer.remove();
+            laserLayer = null;
+        }
+
+        System.out.println("3D Laser Visualizer stopped");
+    }
+
+
+    @Override
+    public void shutdown() throws Exception {
+        stop();
+        System.out.println("3D Laser Visualizer shutdown");
+    }
+    private void cancelOriginSelection() {
+        if (originSelectionComponent != null &&
+                originSelectionListener != null) {
+
+            originSelectionComponent.removeMouseListener(
+                    originSelectionListener
+            );
+        }
+
+        originSelectionComponent = null;
+        originSelectionListener = null;
+    }
+    private void beginOriginSelection() {
+        if (!running || laserLayer == null) {
+            System.out.println("LASER: Plugin is not ready for origin selection");
+            return;
+        }
+
+        cancelOriginSelection();
+        var globe = delegate.getGlobeManager().getPrimaryGlobeDelegate();
+        var component = globe.getWorldWindow().getComponent();
+
+        java.awt.event.MouseAdapter listener =
+                new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent event) {
+                if (event.getButton() != java.awt.event.MouseEvent.BUTTON1) {
+                    return;
+                }
+
+                var point = globe.getGlobeLocationFromPoint(event.getPoint());
+
+                if (point == null) {
+                    System.out.println("LASER: No terrain at selected point");
+                    return;
+                }
+
+                try {
+                    var terrain = LaserTerrainService.queryTerrain(
+                            point.getLatitude(),
+                            point.getLongitude()
+                    );
+
+                   
+                    originLatitude = terrain.latitude();
+                    originLongitude = terrain.longitude();
+
+                    requestBeamUpdate();
+                    System.out.printf(
+                            "LASER ORIGIN SELECTED: %.6f, %.6f%n",
+                            originLatitude,
+                            originLongitude
+                    );
+
+                    cancelOriginSelection();
+
+                } catch (Exception e) {
+                    System.err.println(
+                            "LASER ORIGIN SELECTION FAILED: " + e.getMessage()
+                    );
+                }
+            }
+        };
+
+        originSelectionComponent = component;
+        originSelectionListener = listener;
+        component.addMouseListener(listener);
+        System.out.println("LASER: Click terrain to select origin");
+    }
+    private void requestBeamUpdate() {
+ 
+    long requestId = terrainRequestId.incrementAndGet();
+ 
+    if (terrainWorker != null) {
+        terrainWorker.cancel(true);
+        terrainWorker = null;
+    }
+ 
+    if (!running || laserLayer == null) {
+        return;
+    }
+ 
+    final double latitude = originLatitude;
+    final double longitude = originLongitude;
+    final LaserSettings currentSettings = settings;
+    final LaserBeamLayer currentLayer = laserLayer;
+ 
+    if (!currentSettings.visible()) {
+        currentLayer.setVisible(false);
+        return;
+    }
+ 
+    terrainWorker =
+            new SwingWorker<LaserBeamCalculator.Beam, Void>() {
+ 
+        @Override
+        protected LaserBeamCalculator.Beam doInBackground()
+                throws Exception {
+ 
+            var terrain = LaserTerrainService.queryTerrain(
+                    latitude, longitude);
+ 
+            if (isCancelled()) {
+                return null;
+            }
+ 
+            return LaserTerrainBeamCalculator.calculate(
+                    latitude,
+                    longitude,
+                    terrain.elevation(),
+                    currentSettings);
+        }
+ 
+        @Override
+        protected void done() {
+ 
+            if (isCancelled()
+                    || requestId != terrainRequestId.get()
+                    || !running
+                    || laserLayer != currentLayer) {
+                return;
+            }
+ 
+            try {
+                var result = get();
+ 
+                if (result != null) {
+                    currentLayer.applyCalculatedBeam(
+                            result, currentSettings);
+                }
+ 
+            } catch (CancellationException e) {
+                // An updated request replaced this calculation.
+ 
+            } catch (Exception e) {
+                currentLayer.setVisible(false);
+                System.err.println(
+                        "LASER TERRAIN UPDATE FAILED: "
+                        + e.getMessage());
+            }
+        }
+    };
+ 
+    terrainWorker.execute();
+}
+        public LaserSettings getSettings() {
+        return settings;
+    }
+}
+

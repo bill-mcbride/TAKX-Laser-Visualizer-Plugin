@@ -1,0 +1,22 @@
+# Compiled Java files
+*.class
+build/
+
+# Local dependency libraries and SDK
+libs/
+takx-590-sdk/
+takx-590-sdk.zip
+
+# Development backups
+*.bak
+*.backup
+*.before-*
+*.pre-*
+*.terrain-backup
+*SOURCE-BACKUP.zip
+
+# Old compiled plugin versions
+*.jar
+
+# Keep the completed v1.0.8 release
+!laser-visualizer-1.0.8-test.jar
