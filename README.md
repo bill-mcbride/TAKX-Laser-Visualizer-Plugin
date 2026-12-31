@@ -46,3 +46,10 @@ Java source files are located in `src/main/java/com/bill/takx/laser/`.
 Development/test release. Not yet validated for operational use.
 
 
+
+
+Acknowledgments
+Bill McBride: Project creator, developer, and testing.
+Microsoft Copilot: AI-assisted Java development, debugging, terrain-intersection logic, technical documentation, and GitHub repository setup.
+This project was developed through collaboration between Bill McBride and Microsoft Copilot.
+
